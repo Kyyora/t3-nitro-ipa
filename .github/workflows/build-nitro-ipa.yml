@@ -1,0 +1,147 @@
+name: Build T3 Code Nitro IPA
+
+on:
+  schedule:
+    # Check for upstream updates every 6 hours
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Force rebuild even if upstream mobile-nitro did not change'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-t3-nitro-ipa
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - name: Select Xcode 27
+        run: |
+          xcode="$(ls -d /Applications/Xcode_27*.app /Applications/Xcode.app 2>/dev/null | sort -V | tail -n 1)"
+          echo "Available Xcodes:"
+          ls -d /Applications/Xcode*.app
+          echo "Selected: $xcode"
+          sudo xcode-select -s "$xcode/Contents/Developer"
+          xcodebuild -version
+
+      - name: Clone pingdotgg/t3code
+        run: |
+          git clone --depth 1 https://github.com/pingdotgg/t3code.git t3code
+          cd t3code
+          SHA="$(git rev-parse --short HEAD)"
+          echo "UPSTREAM_SHA=$SHA" >> "$GITHUB_ENV"
+          echo "Upstream commit: $SHA ($(git log -1 --pretty=%s))"
+
+      - name: Check if rebuild is needed
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          LATEST_BODY="$(gh release view --json body --jq '.body' 2>/dev/null || echo '')"
+          if [[ "${{ inputs.force }}" == "true" ]]; then
+            echo "Force rebuild requested."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if echo "$LATEST_BODY" | grep -q "Upstream commit: \`$UPSTREAM_SHA\`"; then
+            echo "Upstream commit $UPSTREAM_SHA already built. Skipping."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "should_build=true" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Bun
+        if: steps.check.outputs.should_build == 'true'
+        uses: oven-sh/setup-bun@v2
+
+      - name: Setup Node & pnpm
+        if: steps.check.outputs.should_build == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install pnpm & ldid
+        if: steps.check.outputs.should_build == 'true'
+        run: |
+          npm install -g pnpm@12.26.0
+          brew install ldid
+
+      - name: Cache T3Markdown vendor
+        if: steps.check.outputs.should_build == 'true'
+        uses: actions/cache@v4
+        with:
+          path: t3code/apps/mobile-nitro/Modules/T3Markdown/vendor
+          key: nitro-t3markdown-v1-${{ hashFiles('t3code/apps/mobile-nitro/Modules/T3Markdown/scripts/vendor.sh') }}
+
+      - name: Cache SwiftPM SourcePackages
+        if: steps.check.outputs.should_build == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            t3code/apps/mobile-nitro/.nitro/ios/SourcePackages
+            ~/Library/Caches/org.swift.swiftpm
+          key: nitro-swiftpm-v1-${{ hashFiles('t3code/apps/mobile-nitro/ios/ReactNitro.xcodeproj/project.pbxproj', 't3code/pnpm-lock.yaml') }}
+          restore-keys: |
+            nitro-swiftpm-v1-
+
+      - name: Install dependencies & prepare native
+        if: steps.check.outputs.should_build == 'true'
+        working-directory: t3code
+        run: |
+          pnpm install --filter=@t3tools/mobile-nitro...
+          pnpm --filter @t3tools/mobile-nitro run prepare:native
+
+      - name: Build unsigned Release iOS app
+        if: steps.check.outputs.should_build == 'true'
+        working-directory: t3code
+        run: |
+          TMP="$(mktemp -d /private/tmp/nitro-build.XXXXXX)"
+          echo "BUILD_TMP=$TMP" >> "$GITHUB_ENV"
+          xcodebuild \
+            -project apps/mobile-nitro/ios/ReactNitro.xcodeproj \
+            -scheme ReactNitro \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$TMP" \
+            -clonedSourcePackagesDirPath "$PWD/apps/mobile-nitro/.nitro/ios/SourcePackages" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
+            build
+
+      - name: Fakesign and pack IPA
+        if: steps.check.outputs.should_build == 'true'
+        run: |
+          APP_PATH="$(find "$BUILD_TMP/Build/Products/Release-iphoneos" -maxdepth 1 -name '*.app' | head -n 1)"
+          echo "Found app: $APP_PATH"
+          # Fakesign nested frameworks, dylibs, appex, and main binary
+          find "$APP_PATH" -type f \( -name '*.dylib' \) -exec ldid -S {} \;
+          find "$APP_PATH" -type d \( -name '*.framework' -o -name '*.appex' \) -exec ldid -S {} \;
+          ldid -S "$APP_PATH"
+
+          mkdir -p "$BUILD_TMP/ipa/Payload"
+          cp -R "$APP_PATH" "$BUILD_TMP/ipa/Payload/"
+          (cd "$BUILD_TMP/ipa" && zip -qr "$PWD/T3Nitro.ipa" Payload)
+          mv "$BUILD_TMP/ipa/T3Nitro.ipa" "$GITHUB_WORKSPACE/T3Nitro.ipa"
+          ls -lh "$GITHUB_WORKSPACE/T3Nitro.ipa"
+
+      - name: Publish GitHub Release
+        if: steps.check.outputs.should_build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="nitro-b${{ github.run_number }}-${UPSTREAM_SHA}"
+          COMMIT_MSG="$(cd t3code && git log -1 --pretty=%s)"
+          gh release create "$TAG" "$GITHUB_WORKSPACE/T3Nitro.ipa" \
+            --title "T3 Code Nitro (Build ${{ github.run_number }})" \
+            --notes "Upstream commit: \`$UPSTREAM_SHA\` — $COMMIT_MSG"
